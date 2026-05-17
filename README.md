@@ -107,30 +107,6 @@ data class FloodCell(
 
 셀 크기는 약 40m × 40m 그리드입니다.
 
-### 더미 데이터 (현재 적용)
-
-강남역·신논현역 일대(2010·2022년 실제 침수 기록 참고)를 기반으로 핫스팟 16개를 설정합니다.
-
-- 강남역 사거리, 9~11번 출구 골목: 고위험 (riskLevel 70~100)
-- 서초대로 선형: 중위험 (hline 타원 패턴)
-- 신논현역, 역삼로 교차점: 중위험 산발
-- 논현로 골목: 저위험 산발
-
-### 서버 연동 방법
-
-`MainActivity.loadFloodData()`에서 `getMockFloodData()` 호출을 Retrofit 호출로 교체하고, 결과를 `applyFloodDataset(dataset)`에 전달하면 됩니다.
-
-```kotlin
-private fun loadFloodData() {
-    lifecycleScope.launch {
-        val dataset = RetrofitClient.floodService.getFloodData().body()!!
-        applyFloodDataset(dataset)
-    }
-}
-```
-
----
-
 ## 사용 기술
 
 - **지도 SDK:** TMap Android SDK 3.5, VSM TMap SDK v2 2.0.0
