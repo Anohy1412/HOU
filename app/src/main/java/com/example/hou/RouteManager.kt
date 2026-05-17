@@ -14,24 +14,21 @@ import com.skt.tmap.overlay.TMapPolyLine
 import com.skt.tmap.TMapView
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlin.math.*
 
 /**
  * 침수 배너 표시 상태.
- * NONE: 배너 없음 / DETOUR_ACTIVE: 우회 성공 / UNAVOIDABLE: 우회 불가 경고
+ * NONE      : 배너 없음
+ * CAUTION   : 경로상 주의 구간 (위험도 50~69)
+ * DANGER    : 경로상 위험 구간 (위험도 70 이상)
  */
-enum class FloodBannerState { NONE, DETOUR_ACTIVE, UNAVOIDABLE }
+enum class FloodBannerState { NONE, CAUTION, DANGER }
 
 /**
  * POI 검색, 경로 탐색, 경로 렌더링을 담당합니다.
- *
- * 침수 우회 경로 탐색 흐름:
- *   1. FloodRouter에서 위험 블록 측면의 앵커포인트 계산
- *   2. 출발→앵커, 앵커→도착 구간을 TMap API에 각각 병렬 요청
- *   3. 응답을 이어붙여 최종 경로 생성
- *   4. 이어붙인 경로가 여전히 위험구역 통과 시 UNAVOIDABLE 배너 표시
+ * 침수 우회는 수행하지 않으며, 경로상 침수 위험도에 따라 배너 경고만 표시합니다.
  */
 class RouteManager(
     private val context: Context,
@@ -43,6 +40,17 @@ class RouteManager(
     private val onSearchResults: (List<PoiItem>) -> Unit,
     private val onFloodBanner: ((FloodBannerState) -> Unit)? = null,
 ) {
+    companion object {
+        /** 경로 포인트 기준 침수 셀 감지 반경 (미터) */
+        private const val ROUTE_FLOOD_CHECK_RADIUS_M = 60.0
+
+        /** 주의 구간 최소 위험도 */
+        private const val RISK_CAUTION = 50
+
+        /** 위험 구간 최소 위험도 */
+        private const val RISK_DANGER = 70
+    }
+
     // ──────────────────────────────────────────
     // 공유 데이터
     // ──────────────────────────────────────────
@@ -83,7 +91,7 @@ class RouteManager(
     }
 
     // ──────────────────────────────────────────
-    // 목적지 설정
+    // 목적지 설정 및 경로 탐색
     // ──────────────────────────────────────────
     fun setDestination(item: PoiItem, currentLocation: TMapPoint?) {
         val lat = item.noorLat.toDoubleOrNull() ?: return
@@ -105,13 +113,11 @@ class RouteManager(
         tMapView.setCenterPoint(lat, lon)
         tMapView.zoomLevel = 15
 
-        currentLocation?.let {
-            findFloodAvoidRoute(it, destinationPoint!!)
-        }
+        currentLocation?.let { findRoute(it, destinationPoint!!) }
     }
 
     // ──────────────────────────────────────────
-    // 기본 경로 탐색 (우회 없음, 내부 위임용)
+    // 경로 탐색 (일반 경로, 우회 없음)
     // ──────────────────────────────────────────
     fun findRoute(start: TMapPoint, end: TMapPoint, isRerouting: Boolean = false) {
         scope.launch(Dispatchers.IO) {
@@ -122,8 +128,7 @@ class RouteManager(
                 )
                 withContext(Dispatchers.Main) {
                     if (resp.isSuccessful && resp.body() != null) {
-                        applyRouteFeatures(resp.body()!!.features, isRerouting,
-                            bannerState = FloodBannerState.NONE)
+                        applyRouteFeatures(resp.body()!!.features, isRerouting)
                     } else {
                         Toast.makeText(context, "경로 탐색에 실패했습니다.", Toast.LENGTH_SHORT).show()
                     }
@@ -136,140 +141,75 @@ class RouteManager(
         }
     }
 
-    // ──────────────────────────────────────────
-    // 침수 우회 경로 탐색
-    // ──────────────────────────────────────────
+    // 재탐색 진입점 (NavigationManager에서 호출)
     fun findFloodAvoidRoute(
         start: TMapPoint,
         end: TMapPoint,
         isRerouting: Boolean = false
     ) {
-        val router = FloodRouter(floodDataset)
+        // 우회 없이 일반 경로로 탐색
+        findRoute(start, end, isRerouting)
+    }
 
-        // ── 0단계: 우회 불가 판단 ──────────────────────────────────────
-        if (router.isDestinationInDanger(end) || router.isBypassImpossible(start, end)) {
-            onFloodBanner?.invoke(FloodBannerState.UNAVOIDABLE)
-            scope.launch(Dispatchers.IO) {
-                try {
-                    val resp = RetrofitClient.tmapService.getCarRoute(
-                        appKey = BuildConfig.TMAP_APP_KEY,
-                        body   = buildRouteBody(start, end)
-                    )
-                    withContext(Dispatchers.Main) {
-                        if (resp.isSuccessful && resp.body() != null) {
-                            applyRouteFeatures(resp.body()!!.features, isRerouting,
-                                bannerState = FloodBannerState.UNAVOIDABLE)
-                        } else {
-                            Toast.makeText(context, "경로 탐색에 실패했습니다.", Toast.LENGTH_SHORT).show()
-                        }
-                    }
-                } catch (e: Exception) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(context, "네트워크 연결이 불안정합니다.", Toast.LENGTH_SHORT).show()
-                    }
+    // ──────────────────────────────────────────
+    // 경로 포인트 → 침수 배너 상태 계산
+    // ──────────────────────────────────────────
+    /**
+     * 경로 포인트 중 floodDataset 셀과 ROUTE_FLOOD_CHECK_RADIUS_M 이내인 것이 있으면
+     * 최고 위험도를 기준으로 배너 상태를 반환합니다.
+     *
+     * DANGER  : 위험도 70 이상 셀이 경로에 걸침
+     * CAUTION : 위험도 50~69 셀이 경로에 걸침
+     * NONE    : 해당 없음
+     */
+    private fun calcFloodBannerState(routePoints: List<TMapPoint>): FloodBannerState {
+        if (floodDataset.cells.isEmpty() || routePoints.isEmpty()) return FloodBannerState.NONE
+
+        var maxRisk = 0
+        for (pt in routePoints) {
+            for (cell in floodDataset.cells) {
+                if (haversineM(pt.latitude, pt.longitude, cell.centerLat, cell.centerLon)
+                    < ROUTE_FLOOD_CHECK_RADIUS_M) {
+                    if (cell.riskLevel > maxRisk) maxRisk = cell.riskLevel.toInt()
+                    if (maxRisk >= RISK_DANGER) return FloodBannerState.DANGER // 조기 종료
                 }
             }
-            return
         }
-
-        // ── 1단계: 앵커포인트 계산 (0개 / 1개 / 2개) ─────────────────
-        val anchors = router.findBypassAnchors(start, end)
-
-        if (anchors.isEmpty()) {
-            // 위험구역 없음 → 정상 경로
-            findRoute(start, end, isRerouting)
-            return
-        }
-
-        // ── 2단계: 구간별 병렬 탐색 ──────────────────────────────────
-        // anchors = [A1] → 2구간: start→A1, A1→end
-        // anchors = [A1, A2] → 3구간: start→A1, A1→A2, A2→end
-        val waypoints = listOf(start) + anchors + listOf(end)
-
-        scope.launch(Dispatchers.IO) {
-            try {
-                val deferreds = waypoints.zipWithNext().map { (from, to) ->
-                    async {
-                        RetrofitClient.tmapService.getCarRoute(
-                            appKey = BuildConfig.TMAP_APP_KEY,
-                            body   = buildRouteBody(from, to)
-                        )
-                    }
-                }
-                val responses = deferreds.map { it.await() }
-
-                withContext(Dispatchers.Main) {
-                    val bodies = responses.map { if (it.isSuccessful) it.body() else null }
-
-                    if (bodies.any { it == null }) {
-                        Toast.makeText(context, "우회 경로 탐색에 실패했습니다. 일반 경로로 안내합니다.", Toast.LENGTH_SHORT).show()
-                        findRoute(start, end, isRerouting)
-                        return@withContext
-                    }
-
-                    stitchMultiAndApply(
-                        featuresList = bodies.map { it!!.features },
-                        router       = router,
-                        isRerouting  = isRerouting
-                    )
-                }
-            } catch (e: Exception) {
-                withContext(Dispatchers.Main) {
-                    Toast.makeText(context, "네트워크 연결이 불안정합니다.", Toast.LENGTH_SHORT).show()
-                }
-            }
+        return when {
+            maxRisk >= RISK_DANGER  -> FloodBannerState.DANGER
+            maxRisk >= RISK_CAUTION -> FloodBannerState.CAUTION
+            else                    -> FloodBannerState.NONE
         }
     }
 
     // ──────────────────────────────────────────
-    // 구간 이어붙이기 및 경로 적용
+    // 경로 적용 (공통)
     // ──────────────────────────────────────────
-    private fun stitchMultiAndApply(
-        featuresList: List<List<RouteFeature>>,
-        router: FloodRouter,
+    private fun applyRouteFeatures(
+        features: List<RouteFeature>,
         isRerouting: Boolean
     ) {
-        // 각 구간 포인트/스텝 추출, 구간 경계 중복 포인트 제거
-        var pointOffset = 0
-        val stitchedPoints = mutableListOf<TMapPoint>()
-        val stitchedSteps  = mutableListOf<RouteStep>()
-
-        featuresList.forEachIndexed { idx, features ->
-            val pts   = extractPoints(features)
-            val steps = extractSteps(features, stepIndexOffset = pointOffset)
-            if (idx == 0) {
-                stitchedPoints.addAll(pts)
-            } else {
-                stitchedPoints.addAll(pts.drop(1))  // 앞 구간 마지막 == 이 구간 첫 포인트
-            }
-            stitchedSteps.addAll(steps)
-            pointOffset += pts.size
-        }
-
-        val totalTime = featuresList.sumOf { extractTotalTime(it) }
-        val totalDist = featuresList.sumOf { extractTotalDistance(it) }
-
-        val finalBanner = if (router.isRouteInDanger(stitchedPoints)) {
-            FloodBannerState.UNAVOIDABLE
-        } else {
-            FloodBannerState.DETOUR_ACTIVE
-        }
+        val points = extractPoints(features)
+        val steps  = extractSteps(features, stepIndexOffset = 0)
 
         allRoutePoints.clear()
-        allRoutePoints.addAll(stitchedPoints)
+        allRoutePoints.addAll(points)
         routeSteps.clear()
-        routeSteps.addAll(stitchedSteps)
+        routeSteps.addAll(steps)
 
-        onFloodBanner?.invoke(finalBanner)
+        val bannerState = calcFloodBannerState(points)
+        onFloodBanner?.invoke(bannerState)
         drawPolyline()
+
+        val totalTime     = extractTotalTime(features)
+        val totalDistance = extractTotalDistance(features)
 
         if (isRerouting) {
             upcomingSteps.clear()
             upcomingSteps.addAll(routeSteps)
             onRerouteComplete()
         } else {
-            val suffix = if (finalBanner == FloodBannerState.DETOUR_ACTIVE) " 🔀 우회 경로" else ""
-            onRouteReady("자동차 ${totalTime / 60}분 (%.1fkm)$suffix".format(totalDist / 1000.0))
+            onRouteReady("자동차 ${totalTime / 60}분 (%.1fkm)".format(totalDistance / 1000.0))
         }
     }
 
@@ -292,7 +232,6 @@ class RouteManager(
 
     // ──────────────────────────────────────────
     // RouteFeature → 방향 안내 스텝 추출
-    // stepIndexOffset: 이전 구간 포인트 수를 더해 전체 경로에서의 인덱스 연속성 보장
     // ──────────────────────────────────────────
     private fun extractSteps(
         features: List<RouteFeature>,
@@ -335,37 +274,6 @@ class RouteManager(
         features.firstNotNullOfOrNull { it.properties.totalDistance } ?: 0
 
     // ──────────────────────────────────────────
-    // 단일 구간 경로 바로 적용 (우회 불가, 재탐색 등)
-    // ──────────────────────────────────────────
-    private fun applyRouteFeatures(
-        features: List<RouteFeature>,
-        isRerouting: Boolean,
-        bannerState: FloodBannerState
-    ) {
-        val points = extractPoints(features)
-        val steps  = extractSteps(features, stepIndexOffset = 0)
-
-        allRoutePoints.clear()
-        allRoutePoints.addAll(points)
-        routeSteps.clear()
-        routeSteps.addAll(steps)
-
-        onFloodBanner?.invoke(bannerState)
-        drawPolyline()
-
-        val totalTime     = extractTotalTime(features)
-        val totalDistance = extractTotalDistance(features)
-
-        if (isRerouting) {
-            upcomingSteps.clear()
-            upcomingSteps.addAll(routeSteps)
-            onRerouteComplete()
-        } else {
-            onRouteReady("자동차 ${totalTime / 60}분 (%.1fkm)".format(totalDistance / 1000.0))
-        }
-    }
-
-    // ──────────────────────────────────────────
     // TMap 경로 API 요청 body 생성
     // ──────────────────────────────────────────
     private fun buildRouteBody(
@@ -386,17 +294,14 @@ class RouteManager(
     // ──────────────────────────────────────────
     // 폴리라인 그리기
     // ──────────────────────────────────────────
-    fun drawPolyline(floodWarning: Boolean = false) {
+    fun drawPolyline() {
         tMapView.removeTMapPolyLine("route")
         if (allRoutePoints.isEmpty()) return
 
-        val lineColor    = AndroidColor.parseColor("#215CF3")
-        val outLineColor = AndroidColor.parseColor("#1976D2")
-
         val poly = TMapPolyLine("route", ArrayList(allRoutePoints)).apply {
-            setLineColor(lineColor)
+            setLineColor(AndroidColor.parseColor("#215CF3"))
             setLineWidth(8f)
-            setOutLineColor(outLineColor)
+            setOutLineColor(AndroidColor.parseColor("#1976D2"))
             setOutLineWidth(2f)
         }
         tMapView.addTMapPolyLine(poly)
@@ -447,5 +352,17 @@ class RouteManager(
                 }
             }
         }
+    }
+
+    // ──────────────────────────────────────────
+    // 유틸
+    // ──────────────────────────────────────────
+    private fun haversineM(lat1: Double, lon1: Double, lat2: Double, lon2: Double): Double {
+        val R    = 6_371_000.0
+        val dLat = Math.toRadians(lat2 - lat1)
+        val dLon = Math.toRadians(lon2 - lon1)
+        val a    = sin(dLat / 2).pow(2) +
+                   cos(Math.toRadians(lat1)) * cos(Math.toRadians(lat2)) * sin(dLon / 2).pow(2)
+        return R * 2 * atan2(sqrt(a), sqrt(1 - a))
     }
 }

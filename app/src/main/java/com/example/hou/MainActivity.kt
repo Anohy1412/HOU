@@ -21,6 +21,7 @@ import android.speech.tts.TextToSpeech
 import com.example.hou.data.model.PoiItem
 import com.example.hou.data.network.RetrofitClient
 import com.google.android.gms.location.LocationServices
+import com.skt.tmap.TMapPoint
 import com.skt.tmap.TMapView
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -72,7 +73,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     // ──────────────────────────────────────────
     // 침수 히트맵 UI 상태
     // ──────────────────────────────────────────
-    private var uiIsFloodVisible  by mutableStateOf(false)
+    private var uiIsFloodVisible  by mutableStateOf(true)
     private var uiFloodBannerState by mutableStateOf(FloodBannerState.NONE)
 
     // ──────────────────────────────────────────
@@ -241,6 +242,9 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     if (::locationManager.isInitialized) {
                         locationManager.fetchCurrentLocation()
                     }
+                    if (uiIsFloodVisible) {
+                        floodHeatmapManager.show(currentFloodDataset)
+                    }
                 }
             })
         }
@@ -256,7 +260,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
                     routeManager.findFloodAvoidRoute(curLoc, it, isRerouting = true)
                 }
             },
-            onArrived = { stopNavigation() },
+            onArrived = { showArrivalDialog() },
             onRemainDistanceChanged = { uiRemainDistance = it },
             onPolylineTrim = { routeManager.drawPolyline() }
         )
@@ -311,7 +315,7 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             }
         )
 
-        floodHeatmapManager = FloodHeatmapManager(tMapView)
+        floodHeatmapManager = FloodHeatmapManager(tMapView, lifecycleScope)
     }
 
     private fun registerSensors() {
@@ -326,11 +330,12 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
 
     /**
      * 침수 데이터를 로드합니다.
-     * 현재는 getMockFloodData()를 사용하며, 서버 연동 시 Retrofit 호출로 교체하면 됩니다.
+     * 현재는 getFloodData()를 사용하며, 서버 연동 시 Retrofit 호출로 교체하면 됩니다.
      */
     private fun loadFloodData() {
-        val dataset = getMockFloodData()
+        val dataset = getFloodData()
         applyFloodDataset(dataset)
+        floodHeatmapManager.show(dataset)
         Log.d(TAG, "침수 데이터 로드 완료: ${dataset.cells.size}개 셀")
     }
 
@@ -475,20 +480,51 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
     private fun findRouteFromSearch() {
         if (uiOriginQuery.isBlank() || uiDestQuery.isBlank()) return
 
-        val startPoint = if (originPoi == null) {
-            locationManager.currentLocation
-        } else {
-            val lat = originPoi!!.noorLat.toDoubleOrNull()
-            val lon = originPoi!!.noorLon.toDoubleOrNull()
-            if (lat != null && lon != null) com.skt.tmap.TMapPoint(lat, lon)
-            else locationManager.currentLocation
-        }
+        // 출발지 좌표 확정
+        when {
+            // ① POI 선택으로 좌표 이미 있음
+            originPoi != null -> {
+                val lat = originPoi!!.noorLat.toDoubleOrNull()
+                val lon = originPoi!!.noorLon.toDoubleOrNull()
+                val startPoint = if (lat != null && lon != null) TMapPoint(lat, lon)
+                else locationManager.currentLocation
+                executeRoute(startPoint)
+            }
+            // ② 현재 위치 키워드이면 GPS 좌표 사용
+            uiOriginQuery == MY_LOCATION_LABEL ||
+                    uiOriginQuery == "현재 위치" ||
+                    uiOriginQuery.startsWith("현재 위치 확인") -> {
+                executeRoute(locationManager.currentLocation)
+            }
+            // ③ 히스토리 등 텍스트만 있는 경우 → POI 검색으로 좌표 조회
+            else -> {
+                uiIsSearching = true
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val point = try {
+                        val resp = RetrofitClient.tmapService.searchPOI(
+                            appKey  = BuildConfig.TMAP_APP_KEY,
+                            keyword = uiOriginQuery
+                        )
+                        val poi = resp.body()?.searchPoiInfo?.pois?.poiList?.firstOrNull()
+                        val lat = poi?.noorLat?.toDoubleOrNull()
+                        val lon = poi?.noorLon?.toDoubleOrNull()
+                        if (lat != null && lon != null) TMapPoint(lat, lon) else null
+                    } catch (e: Exception) { null }
 
+                    withContext(Dispatchers.Main) {
+                        uiIsSearching = false
+                        executeRoute(point ?: locationManager.currentLocation)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun executeRoute(startPoint: TMapPoint?) {
         if (startPoint == null) {
             Toast.makeText(this, "현재 위치를 가져오는 중입니다. 잠시 후 다시 시도해주세요.", Toast.LENGTH_SHORT).show()
             return
         }
-
         uiShowSearchScreen = false
         routeManager.searchAndRoute(uiDestQuery, startPoint)
     }
@@ -554,6 +590,16 @@ class MainActivity : ComponentActivity(), TextToSpeech.OnInitListener {
             .setMessage("경로 안내를 종료하시겠습니까?")
             .setPositiveButton("예") { d, _ -> stopNavigation(); d.dismiss() }
             .setNegativeButton("아니오") { d, _ -> d.dismiss() }
+            .show()
+    }
+
+    private fun showArrivalDialog() {
+        stopNavigation()   // 위치 업데이트·TTS 등 먼저 정지
+        AlertDialog.Builder(this)
+            .setTitle("목적지 도착")
+            .setMessage("목적지에 도착했습니다.\n경로 안내를 종료합니다.")
+            .setPositiveButton("확인") { d, _ -> d.dismiss() }
+            .setCancelable(false)
             .show()
     }
 

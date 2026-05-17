@@ -132,8 +132,8 @@ fun NavScreen(
                     .zIndex(10f)
             ) {
                 when (floodBannerState) {
-                    FloodBannerState.UNAVOIDABLE -> FloodUnavoidableBanner()
-                    FloodBannerState.DETOUR_ACTIVE -> FloodDetourBanner()
+                    FloodBannerState.DANGER  -> FloodDangerBanner()
+                    FloodBannerState.CAUTION -> FloodCautionBanner()
                     else -> {}
                 }
             }
@@ -323,11 +323,11 @@ fun NavScreen(
 }
 
 // ──────────────────────────────────────────────────────────────
-// ★ 우회 불가 경고 배너 (목적지가 위험구역 내 or 우회 불가)
+// ★ 위험 배너 — 경로상 위험도 70 이상 침수 구간 통과
 // ──────────────────────────────────────────────────────────────
 
 @Composable
-fun FloodUnavoidableBanner() {
+fun FloodDangerBanner() {
     Card(
         shape = RoundedCornerShape(14.dp),
         colors = CardDefaults.cardColors(containerColor = Color(0xFFB71C1C)),
@@ -342,7 +342,7 @@ fun FloodUnavoidableBanner() {
             horizontalArrangement = Arrangement.Center
         ) {
             Text(
-                text = "⚠️  침수 위험 지역을 우회하기 어렵습니다. 이동에 주의하세요.",
+                text = "🚨  경로에 침수 위험 구간이 있습니다. 각별히 주의하세요.",
                 color = Color.White,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
@@ -353,14 +353,14 @@ fun FloodUnavoidableBanner() {
 }
 
 // ──────────────────────────────────────────────────────────────
-// ★ 우회 성공 안내 배너 (우회 경로로 안내 중)
+// ★ 주의 배너 — 경로상 위험도 50~69 침수 구간 통과
 // ──────────────────────────────────────────────────────────────
 
 @Composable
-fun FloodDetourBanner() {
+fun FloodCautionBanner() {
     Card(
         shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF1565C0)),
+        colors = CardDefaults.cardColors(containerColor = Color(0xFFF57C00)),
         elevation = CardDefaults.cardElevation(8.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -372,7 +372,7 @@ fun FloodDetourBanner() {
             horizontalArrangement = Arrangement.Center
         ) {
             Text(
-                text = "🔀  침수 위험 지역을 우회한 경로로 안내합니다.",
+                text = "⚠️  경로에 침수 주의 구간이 있습니다. 안전 운전하세요.",
                 color = Color.White,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
